@@ -104,8 +104,16 @@ class Preview:
             decoder.stop()
         self.still_jobs.clear()
         self.still = None
+        self.warm_stills = ()
         if clear:
             self.frame = None
+
+    def discard(self, paths):
+        if self.still is not None and self.still[0] in paths:
+            self.stop(clear=True)
+        for key in tuple(self.stills):
+            if key[0] in paths:
+                del self.stills[key]
 
     def show(self, media, position, *, index=None, warm=False):
         self.stop_playback()

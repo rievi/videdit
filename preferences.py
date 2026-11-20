@@ -15,6 +15,12 @@ class BrowseMode(Enum):
     SECONDS = "Whole seconds"
 
 
+class RulerSnap(Enum):
+    NONE = "None"
+    KEYFRAMES = "Keyframes"
+    SECONDS = "Seconds"
+
+
 @dataclass(frozen=True)
 class ArrowSkip:
     """A skip stored as microseconds or as a count of browse points."""
@@ -55,18 +61,28 @@ class BrowsePreferences:
     mode: BrowseMode = BrowseMode.KEYFRAMES
     snap_edges: bool = True
     skips: dict[BrowseMode, dict[str, ArrowSkip]] = field(default_factory=lambda: {
-        mode: {"arrow": ArrowSkip(SECOND), "ctrl_arrow": ArrowSkip(5 * SECOND)}
+        mode: {"arrow": ArrowSkip(SECOND), "shift_arrow": ArrowSkip(5 * SECOND)}
         for mode in BrowseMode
     })
+    ruler_snap: RulerSnap = RulerSnap.NONE
 
     @property
     def active_skips(self):
         return self.skips[self.mode]
 
+    @property
+    def pointer_mode(self):
+        if self.ruler_snap is RulerSnap.KEYFRAMES:
+            return BrowseMode.KEYFRAMES
+        if self.ruler_snap is RulerSnap.SECONDS:
+            return BrowseMode.SECONDS
+        return self.mode
+
     def to_data(self):
         return {
             "browse_mode": self.mode.name.lower(),
             "snap_edges": self.snap_edges,
+            "ruler_snap": self.ruler_snap.name.lower(),
             "skips": {mode.name.lower(): {name: skip.to_data() for name, skip in shortcuts.items()}
                       for mode, shortcuts in self.skips.items()},
         }
@@ -78,6 +94,11 @@ class BrowsePreferences:
         snap_edges = data.get("snap_edges")
         if type(snap_edges) is bool:
             self.snap_edges = snap_edges
+        selected_snap = data.get("ruler_snap")
+        for snap in RulerSnap:
+            if selected_snap == snap.name.lower():
+                self.ruler_snap = snap
+                break
         saved_skips = data.get("skips")
         for mode, shortcuts in self.skips.items():
             key = mode.name.lower()
@@ -87,7 +108,10 @@ class BrowsePreferences:
             if not isinstance(per_mode, dict):
                 continue
             for name in shortcuts:
-                skip = ArrowSkip.from_data(per_mode.get(name), mode)
+                saved = per_mode.get(name)
+                if name == "shift_arrow" and name not in per_mode:
+                    saved = per_mode.get("ctrl_arrow")
+                skip = ArrowSkip.from_data(saved, mode)
                 if skip is not None:
                     shortcuts[name] = skip
 

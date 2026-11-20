@@ -15,27 +15,30 @@ Click **Import**, then drag a video onto the timeline or click **Add to timeline
 
 Click or drag on the ruler to move the playhead. The **Browse** control cycles through **Keyframes** (the default), **All frames**, and **Whole seconds**. VidEdit indexes frames in the background and caches recent previews, including nearby keyframes. The ruler shows unlabeled time ticks between labels and adds frame ticks as you zoom in. **Snap to edges** lets the mouse playhead land on nearby cut points, even between keyframes.
 
-The bottom status line timestamps actions in local time and shows indexing progress for clips on the timeline.
+Use **Snap** beside **Snap to edges** to make the ruler jump to the nearest keyframe or whole second. The same setting snaps clip handles to source keyframes or whole seconds during trims and extensions. **None** follows the current Browse mode. Enabled edge snapping takes priority when scrubbing near a cut.
 
-Drag a clip by its body to reorder it. Drag either edge to trim it or restore available footage from its source. Following clips shift with the edit. Trim points follow the selected browse mode. Hold the pointer at either end of the timeline to continue trimming beyond the visible range, or press `Esc` to cancel a trim.
+The bottom status line timestamps actions in local time and shows the file currently being indexed. Timeline sources take priority over files that are only in Input files.
+
+Drag a clip by its body to reorder it. Drag either edge to trim it or restore available footage from its source. Following clips shift with the edit. Hold the pointer at either end of the timeline to continue trimming beyond the visible range, or press `Esc` to cancel a trim.
 
 Preview playback uses the source's default audio track, or its first track when a default is unavailable.
 
-Select a file under **Input files** and click **Delete (Del)** or press `Delete` to remove it from the panel. Existing timeline clips still use the original file on disk.
+Select a file under **Input files** and click **Delete (Del)** or press `Delete` to remove it and all its clips from the project. VidEdit releases its frame index from memory and the original file stays on disk.
 
 While playing, seeking with the ruler or arrow keys resumes playback when the new preview is ready. The timeline follows the playhead when it moves outside the visible range. Hold a ruler drag at either edge to keep panning in that direction.
 
-Click **Arrow** or **Ctrl+Arrow** next to **Undo** to set each skip. Each browse mode remembers both shortcuts separately and starts with skips of 1 and 5 seconds. In the frame-based modes, choose a frame count or a time in seconds, including fractions. Time skips land on the closest frame allowed by the mode in your direction of travel.
+Click **Arrow** or **Shift+Arrow** next to **Undo** to set each skip. Each browse mode remembers both shortcuts separately and starts with skips of 1 and 5 seconds. In the frame-based modes, choose a frame count or a time in seconds, including fractions. Time skips land on the closest frame allowed by the mode in your direction of travel.
 
-Scroll directly over a clip to choose its category A–Z. You can also select the clip and scroll over **Category (wheel)**, or click that button to advance one letter. Clips start at A, and both halves of a split inherit the original category.
+Scroll without Shift over a clip to choose its category A–Z. You can also select the clip and scroll over **Category (wheel)**, or click that button to advance one letter. Clips start at A, and both halves of a split inherit the original category.
 
 | Action | Shortcut |
 | --- | --- |
 | Play or pause | `Space` |
 | Move playhead by the Arrow skip length | `Left` or `Right` |
-| Move playhead by the Ctrl+Arrow skip length | `Ctrl+Left` or `Ctrl+Right` |
-| Zoom around the pointer | `Ctrl+wheel` over the timeline |
-| Pan horizontally | `Shift+wheel` over the timeline |
+| Move playhead by the Shift+Arrow skip length | `Shift+Left` or `Shift+Right` |
+| Jump to the previous or next clip boundary | `Ctrl+Left` or `Ctrl+Right` |
+| Zoom around the playhead | `Alt+wheel` over the timeline |
+| Pan horizontally | `Ctrl+wheel` over the timeline |
 | Split at playhead | `S` |
 | Remove the selected file or timeline clip in the active panel | `Delete` or `Backspace` |
 | Undo or redo | `Ctrl+Z`, `Ctrl+Shift+Z` or `Ctrl+Y` |
@@ -43,9 +46,13 @@ Scroll directly over a clip to choose its category A–Z. You can also select th
 
 Project files use `.vedit` and reference the original media. Keep the original videos available when reopening a project.
 
-Saving a project stores the active browse mode, edge snapping, and both shortcut settings for all three modes. Settings changed before you save or open a project become the defaults for future sessions.
+A project save includes frame indexes that have finished building. VidEdit reuses these indexes on open when the source files still match. It rebuilds missing or outdated indexes in the background.
 
-Undo tracks every clip addition, move, trim, split, deletion, and category change during the current editing session, with no fixed action limit. The history lives in memory and resets when you open a project. A new edit clears the redo history.
+Saving a project stores the active browse mode, snapping settings, and both shortcut settings for all three modes. Settings changed before you save or open a project become the defaults for future sessions.
+
+Undo tracks input imports and removals as well as clip edits. Undoing a file removal restores the file and its clips and queues the file for indexing. History has no fixed action limit and resets when you open a project. A new edit clears the redo history.
+
+When clips are removed, the playhead follows the same surviving frame. If its clip is removed, it moves to the cut where that clip was.
 
 ## Render
 

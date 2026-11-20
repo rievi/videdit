@@ -8,6 +8,8 @@ from pathlib import Path
 from string import ascii_uppercase
 from tempfile import NamedTemporaryFile
 
+from frame_index import FrameIndex
+
 
 SECOND = 1_000_000
 CATEGORIES = tuple(ascii_uppercase)
@@ -44,8 +46,10 @@ class Clip:
 
 
 class Timeline:
-    def __init__(self, clips=()):
+    def __init__(self, clips=(), *, inputs=(), media=None):
         self.clips = tuple(clips)
+        self.inputs = tuple(inputs)
+        self.media = {} if media is None else dict(media)
         self.past = []
         self.future = []
 
@@ -71,11 +75,37 @@ class Timeline:
                 return index
         return len(self.clips)
 
-    def commit(self, clips):
-        clips = tuple(clips)
-        if clips != self.clips:
-            self.past.append(self.clips)
-            self.clips = clips
+    def removed_spans(self, before, after):
+        # Deletes and inserts keep the surviving clip objects in their original order.
+        survivors = iter(after)
+        survivor = next(survivors, None)
+        removed = []
+        for _, clip, start in self.spans(before):
+            if clip is survivor:
+                survivor = next(survivors, None)
+            else:
+                removed.append((start, clip.length))
+        return removed if survivor is None else ()
+
+    def playhead_after_ripple(self, position, previous_clips):
+        if len(previous_clips) > len(self.clips):
+            removed = self.removed_spans(previous_clips, self.clips)
+            return position - sum(max(0, min(length, position - start)) for start, length in removed)
+        if previous_clips and len(previous_clips) < len(self.clips):
+            for start, length in self.removed_spans(self.clips, previous_clips):
+                if position < start:
+                    break
+                position += length
+        return position
+
+    def commit(self, clips=None, *, inputs=None, media=None):
+        previous = self.clips, self.inputs, self.media
+        updated = (self.clips if clips is None else tuple(clips),
+                   self.inputs if inputs is None else tuple(inputs),
+                   self.media if media is None else dict(media))
+        if updated != previous:
+            self.past.append(previous)
+            self.clips, self.inputs, self.media = updated
             self.future.clear()
 
     def add(self, clip, slot):
@@ -117,13 +147,13 @@ class Timeline:
 
     def undo(self):
         if self.past:
-            self.future.append(self.clips)
-            self.clips = self.past.pop()
+            self.future.append((self.clips, self.inputs, self.media))
+            self.clips, self.inputs, self.media = self.past.pop()
 
     def redo(self):
         if self.future:
-            self.past.append(self.clips)
-            self.clips = self.future.pop()
+            self.past.append((self.clips, self.inputs, self.media))
+            self.clips, self.inputs, self.media = self.future.pop()
 
 
 class BrowsePoints:
@@ -165,13 +195,14 @@ class BrowsePoints:
         return self[max(0, last + count)] if last > 0 else None
 
 
-def save_project(path, sources, clips, cursor, preferences=None):
+def save_project(path, sources, clips, cursor, preferences=None, *, frame_indexes=None):
     def reference(source):
         try:
             return os.path.relpath(source, path.parent)
         except ValueError:
             return str(source)
 
+    sources, clips = tuple(sources), tuple(clips)
     data = {
         "version": 2,
         "sources": [reference(source) for source in sources],
@@ -181,6 +212,16 @@ def save_project(path, sources, clips, cursor, preferences=None):
     }
     if preferences is not None:
         data["preferences"] = preferences.to_data()
+    if frame_indexes:
+        active = set(sources) | {clip.source for clip in clips}
+        saved_indexes = {}
+        for source, index in frame_indexes.items():
+            if source in active:
+                value = index.to_data(source)
+                if value is not None:
+                    saved_indexes[reference(source)] = value
+        if saved_indexes:
+            data["frame_indexes"] = saved_indexes
     write_json(path, data)
 
 
@@ -198,7 +239,7 @@ def write_json(path, data):
             pending.unlink(missing_ok=True)
 
 
-def load_project(path, probe, *, preferences=None):
+def load_project(path, probe, *, preferences=None, frame_indexes=None):
     def reference(value):
         if not isinstance(value, str) or not value:
             raise ValueError("Invalid media path in project.")
@@ -235,4 +276,17 @@ def load_project(path, probe, *, preferences=None):
         raise ValueError("Invalid playhead position.")
     if preferences is not None:
         preferences.apply(data.get("preferences"))
-    return sources, Timeline(clips), cursor * SECOND if legacy else cursor, inputs
+    if frame_indexes is not None:
+        saved_indexes = data.get("frame_indexes")
+        if isinstance(saved_indexes, dict):
+            for name, value in saved_indexes.items():
+                try:
+                    source = sources.get(reference(name))
+                except (OSError, ValueError, RuntimeError):
+                    continue
+                if source is not None:
+                    index = FrameIndex.from_data(value, source)
+                    if index is not None:
+                        frame_indexes[source.path] = index
+    timeline = Timeline(clips, inputs=inputs, media=sources)
+    return sources, timeline, cursor * SECOND if legacy else cursor, inputs

@@ -17,7 +17,7 @@ os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 import pygame
 
 from media import index_frames, micros, probe, render
-from preferences import ArrowSkip, BrowseMode, load_preferences, preferences_path, save_preferences
+from preferences import ArrowSkip, BrowseMode, RulerSnap, load_preferences, preferences_path, save_preferences
 from preview import AUDIO_RATE, Preview, SIZE
 from timeline import (BrowsePoints, CATEGORIES, Clip, SECOND, Timeline, load_project, nearest_point,
                       save_project, timecode)
@@ -91,9 +91,15 @@ class TrimDrag:
 
 @dataclass
 class IndexJob:
+    path: Path
     future: Future
     updates: SimpleQueue
-    status: str = "Waiting to index"
+    cancelled: Event
+    status: str = "Starting frame index"
+
+    def cancel(self):
+        self.cancelled.set()
+        self.future.cancel()
 
 
 class Editor:
@@ -108,8 +114,6 @@ class Editor:
         self.mono = pygame.font.SysFont("Consolas,Courier New", 16)
         self.preview = Preview()
         self.timeline = Timeline()
-        self.media = {}
-        self.inputs = []
         self.input_focus = False
         self.project = None
         self.source = self.selected = None
@@ -133,9 +137,8 @@ class Editor:
         self.workers = ThreadPoolExecutor(max_workers=1)
         self.render_job = None
         self.cancel_render = Event()
-        self.index_workers = ThreadPoolExecutor(max_workers=2)
-        self.cancel_index = Event()
-        self.index_jobs = {}
+        self.index_workers = ThreadPoolExecutor(max_workers=1)
+        self.index_job = None
         self.frame_indexes = {}
         self.index_errors = {}
         self.initial_preview = None
@@ -156,13 +159,13 @@ class Editor:
         if dialog:
             messagebox.showerror("VidEdit", text, parent=self.root())
 
-    def set_arrow_skip(self, control=False):
+    def set_arrow_skip(self, shift=False):
         self.pause()
-        shortcut = "Ctrl+Arrow" if control else "Arrow"
+        shortcut = "Shift+Arrow" if shift else "Arrow"
         title = f"{shortcut} skip"
         mode = self.preferences.mode
         skips = self.preferences.active_skips
-        name = "ctrl_arrow" if control else "arrow"
+        name = "shift_arrow" if shift else "arrow"
         skip = skips[name]
         if mode is BrowseMode.SECONDS:
             count = simpledialog.askinteger(title, "Skip length in whole seconds",
@@ -195,44 +198,78 @@ class Editor:
         self.preferences.snap_edges = not self.preferences.snap_edges
         self.save_browsing_defaults()
 
-    def queue_index(self, path):
-        if path not in self.frame_indexes and path not in self.index_jobs:
-            self.index_errors.pop(path, None)
-            updates = SimpleQueue()
-            future = self.index_workers.submit(index_frames, self.media[path], self.cancel_index, updates.put)
-            self.index_jobs[path] = IndexJob(future, updates)
+    def cycle_ruler_snap(self):
+        options = tuple(RulerSnap)
+        self.preferences.ruler_snap = options[(options.index(self.preferences.ruler_snap) + 1) % len(options)]
+        self.save_browsing_defaults()
+
+    @property
+    def inputs(self):
+        return self.timeline.inputs
+
+    @property
+    def media(self):
+        return self.timeline.media
+
+    def active_sources(self):
+        return set(self.inputs) | {clip.source for clip in self.timeline.clips}
+
+    def discard_indexes(self, paths):
+        if paths:
+            if self.index_job is not None and self.index_job.path in paths:
+                self.index_job.cancel()
+            for path in paths:
+                self.frame_indexes.pop(path, None)
+                self.index_errors.pop(path, None)
+            self.browse_cache.clear()
+            self.preview.discard(paths)
 
     def poll_indexes(self):
-        if not self.index_jobs:
-            return
-        timeline_sources = {clip.source for clip in self.timeline.clips}
-        ready = set()
-        for path, job in tuple(self.index_jobs.items()):
+        timeline_sources = dict.fromkeys(clip.source for clip in self.timeline.clips)
+        job = self.index_job
+        if job is not None and job.future.done():
+            self.index_job = None
+            if not job.cancelled.is_set():
+                self.finish_index(job, job.path in timeline_sources)
+
+        finished = self.frame_indexes.keys() | self.index_errors.keys()
+        timeline_next = next((path for path in timeline_sources if path not in finished), None)
+        job = self.index_job
+        if job is not None:
+            if timeline_next is not None and job.path not in timeline_sources:
+                job.cancel()
+            if job.cancelled.is_set():
+                return
             try:
                 while True:
                     job.status = job.updates.get_nowait()
             except Empty:
                 pass
-            if job.future.done():
-                del self.index_jobs[path]
-                try:
-                    self.frame_indexes[path] = job.future.result()
-                    ready.add(path)
-                    if path in timeline_sources and path != self.initial_preview:
-                        self.notify(f"Finished indexing {path.name}.")
-                except (OSError, ValueError, RuntimeError) as error:
-                    self.index_errors[path] = str(error)
-                    if path in timeline_sources:
-                        self.notify(f"Could not index {path.name}. {error}", error=True)
-        if ready:
-            self.browse_cache.clear()
-            if self.scrub_x is not None:
-                self.scrub_to(self.scrub_x)
-            if not self.playing:
-                current = self.timeline.at(min(self.position, self.timeline.duration - 1))
-                path = current[1].source if current is not None else self.source
-                if path in ready:
-                    self.refresh_preview()
+            return
+
+        path = timeline_next or next((path for path in self.inputs if path not in finished), None)
+        if path is not None:
+            updates, cancelled = SimpleQueue(), Event()
+            future = self.index_workers.submit(index_frames, self.media[path], cancelled, updates.put)
+            self.index_job = IndexJob(path, future, updates, cancelled)
+
+    def finish_index(self, job, on_timeline):
+        path = job.path
+        try:
+            self.frame_indexes[path] = job.future.result()
+        except (OSError, ValueError, RuntimeError) as error:
+            self.index_errors[path] = str(error)
+            self.notify(f"Could not index {path.name}. {error}", error=True)
+            return
+        if on_timeline and path != self.initial_preview:
+            self.notify(f"Finished indexing {path.name}.")
+        self.browse_cache.clear()
+        if self.scrub_x is not None and on_timeline:
+            self.scrub_to(self.scrub_x)
+        if not self.playing:
+            current = self.timeline.at(min(self.position, self.timeline.duration - 1))
+            if path == (current[1].source if current is not None else self.source):
+                self.refresh_preview()
 
     def browse_points(self, keyframes):
         if self.browse_clip_list is not self.timeline.clips:
@@ -260,19 +297,21 @@ class Editor:
                                             filetypes=[("Video files", "*.mkv *.mp4 *.mov *.webm *.avi *.m4v *.ts *.mts *.m2ts"),
                                                        ("All files", "*.*")])
         failures = []
+        media = self.media.copy()
+        inputs = dict.fromkeys(self.inputs)
         for path in paths:
             path = Path(path).resolve()
             try:
-                if path not in self.media:
-                    self.media[path] = probe(path)
-                self.queue_index(path)
-                if path not in self.inputs:
-                    self.inputs.append(path)
+                if path not in inputs and not any(clip.source == path for clip in self.timeline.clips):
+                    media[path] = probe(path)
+                inputs[path] = None
+                self.index_errors.pop(path, None)
                 self.source = path
                 self.input_focus = True
             except (OSError, ValueError, RuntimeError) as error:
                 failures.append(f"{path.name}\n{error}")
         if paths:
+            self.timeline.commit(inputs=inputs, media=media)
             self.refresh_preview()
         if failures:
             self.notify("\n\n".join(failures), error=True, dialog=True)
@@ -287,13 +326,13 @@ class Editor:
             self.notify(f"{path.name} is {self.media[path].video_format}. "
                         f"The project requires {self.project_media.video_format}.", error=True)
             return
-        self.queue_index(path)
+        self.index_errors.pop(path, None)
         slot = len(self.timeline.clips) if slot is None else slot
         self.selected = self.timeline.add(Clip(path, 0, self.media[path].duration), slot)
         self.input_focus = False
         self.refresh_preview()
         if self.preview.still is not None and self.preview.still[0] == path:
-            if path in self.index_jobs or self.preview.loading:
+            if path not in self.frame_indexes or self.preview.loading:
                 self.initial_preview = path
         self.notify(f"Added {path.name} to the timeline.")
 
@@ -304,16 +343,23 @@ class Editor:
             self.notify("Move the playhead inside a clip to split it.")
             return
         _, clip, start = hit
-        if self.preferences.mode is BrowseMode.SECONDS:
-            position = self.position // SECOND * SECOND
-        else:
-            frame_index = self.frame_indexes.get(clip.source)
-            if frame_index is None:
-                self.notify(self.index_errors.get(clip.source, "Indexing frames for this clip…"), error=True)
-                return
-            points = frame_index.frames
-            point = bisect_right(points, clip.start + self.position - start) - 1
-            position = start + points[point] - clip.start if point >= 0 else start
+        position = self.position
+        source_position = clip.start + position - start
+        frame_index = self.frame_indexes.get(clip.source)
+        snap = self.preferences.ruler_snap
+        on_second = snap is RulerSnap.SECONDS and position % SECOND == 0
+        on_keyframe = (snap is RulerSnap.KEYFRAMES and frame_index is not None
+                       and nearest_point(frame_index.keyframes, source_position) == source_position)
+        if not (on_second or on_keyframe):
+            if self.preferences.mode is BrowseMode.SECONDS:
+                position = position // SECOND * SECOND
+            else:
+                if frame_index is None:
+                    self.notify(self.index_errors.get(clip.source, "Indexing frames for this clip…"), error=True)
+                    return
+                points = frame_index.frames
+                point = bisect_right(points, source_position) - 1
+                position = start + points[point] - clip.start if point >= 0 else start
         index = self.timeline.split(max(start, position))
         if index is None:
             self.notify("Move the playhead inside a clip to split it.")
@@ -327,24 +373,37 @@ class Editor:
     def delete(self):
         if self.selected is None:
             return
+        previous_clips = self.timeline.clips
+        path = previous_clips[self.selected].source
         self.timeline.delete(self.selected)
+        if path not in self.active_sources():
+            self.discard_indexes({path})
         self.selected = None
         self.input_focus = False
-        self.refresh_preview()
+        self.refresh_after_ripple(previous_clips)
         self.notify("Clip deleted. The remaining clips shifted together.")
 
     def delete_input(self):
         path = self.source
-        if path is None:
+        if path not in self.inputs:
             return
-        self.inputs.remove(path)
+        media = self.media.copy()
+        del media[path]
+        previous_clips = self.timeline.clips
+        clips = tuple(clip for clip in previous_clips if clip.source != path)
+        removed_clips = len(previous_clips) - len(clips)
+        self.timeline.commit(clips, inputs=(source for source in self.inputs if source != path), media=media)
+        self.discard_indexes({path})
         self.source = None
+        self.selected = None
         self.input_focus = True
-        if self.drag is not None and self.drag[:2] == ("source", path):
-            self.drag = self.drop_slot = None
-        if not self.timeline.clips:
-            self.refresh_preview()
-        self.notify(f"Removed {path.name} from Input files.")
+        self.drag = self.drop_slot = self.trim_drag = self.trim_x = self.scrub_x = None
+        self.refresh_after_ripple(previous_clips)
+        if removed_clips:
+            label = "clip" if removed_clips == 1 else "clips"
+            self.notify(f"Removed {path.name} and its {removed_clips} timeline {label}.")
+        else:
+            self.notify(f"Removed {path.name} from Input files.")
 
     def change_category(self, step, index=None):
         index = self.selected if index is None else index
@@ -357,13 +416,30 @@ class Editor:
     def history(self, redo=False):
         if not (self.timeline.future if redo else self.timeline.past):
             return
+        old_inputs = self.inputs
+        old_sources = self.active_sources()
+        previous_clips = self.timeline.clips
         if redo:
             self.timeline.redo()
         else:
             self.timeline.undo()
+        self.discard_indexes(old_sources - self.active_sources())
+        if self.inputs != old_inputs:
+            restored = next((path for path in self.inputs if path not in old_inputs), None)
+            if restored is not None or self.source not in self.inputs:
+                self.source = restored or next(iter(self.inputs), None)
+            self.input_focus = True
         self.selected = None
-        self.refresh_preview()
+        self.drag = self.drop_slot = self.trim_drag = self.trim_x = self.scrub_x = None
+        self.refresh_after_ripple(previous_clips)
         self.notify("Edit redone." if redo else "Edit undone.")
+
+    def refresh_after_ripple(self, previous_clips):
+        previous_position = self.position
+        self.position = self.timeline.playhead_after_ripple(previous_position, previous_clips)
+        self.refresh_preview()
+        if self.position != previous_position:
+            self.follow_playhead(self.position)
 
     def save(self):
         self.pause()
@@ -378,7 +454,9 @@ class Editor:
         try:
             if path in self.media:
                 raise ValueError("Choose a project path different from your source files.")
-            save_project(path, self.inputs, self.timeline.clips, self.position, self.preferences)
+            self.poll_indexes()
+            save_project(path, self.inputs, self.timeline.clips, self.position, self.preferences,
+                         frame_indexes=self.frame_indexes)
             self.project = path
             self.notify(f"Saved {path.name}.")
         except (OSError, ValueError) as error:
@@ -393,8 +471,10 @@ class Editor:
             return
         path = Path(name).resolve()
         preferences = load_preferences(self.preferences_path)
+        indexes = {}
         try:
-            self.media, self.timeline, self.position, self.inputs = load_project(path, probe, preferences=preferences)
+            _, self.timeline, self.position, _ = load_project(path, probe, preferences=preferences,
+                                                              frame_indexes=indexes)
         except (OSError, ValueError, RuntimeError) as error:
             self.notify(str(error), error=True, dialog=True)
             return
@@ -404,18 +484,15 @@ class Editor:
         self.input_focus = not self.timeline.clips
         self.selected = None
         self.scroll = 0
-        self.cancel_index.set()
-        for job in self.index_jobs.values():
-            job.future.cancel()
-        self.cancel_index = Event()
-        self.index_jobs.clear()
+        if self.index_job is not None:
+            self.index_job.cancel()
         self.index_errors.clear()
-        self.frame_indexes.clear()
+        self.frame_indexes = indexes
+        self.browse_cache.clear()
         self.initial_preview = None
+        self.drag = self.drop_slot = self.trim_drag = self.trim_x = self.scrub_x = None
         self.preview.stop(clear=True)
         self.preview.stills.clear()
-        for source in dict.fromkeys([*(clip.source for clip in self.timeline.clips), *self.inputs]):
-            self.queue_index(source)
         self.set_view(0)
         self.refresh_preview()
         self.notify(f"Opened {path.name}.")
@@ -527,7 +604,7 @@ class Editor:
         if (self.preview.still is None or self.preview.still[0] != path or path in self.index_errors
                 or not any(clip.source == path for clip in self.timeline.clips)):
             self.initial_preview = None
-        elif path not in self.index_jobs and not self.preview.loading:
+        elif path in self.frame_indexes and not self.preview.loading:
             self.initial_preview = None
             if self.preview.failed:
                 self.notify(f"Could not load the preview for {path.name}.", error=True)
@@ -762,20 +839,21 @@ class Editor:
             color = ERROR if kind == "source" and not self.can_add(value) else TEXT
             pygame.draw.line(self.screen, color, (x, self.track.y - 4), (x, self.track.bottom + 3), 3)
         if trim is None:
-            hint = "Drag clip edges to trim   ·   Ctrl + wheel to zoom   ·   Shift + wheel to pan   ·   Wheel over clips for A–Z"
+            hint = ("Drag clip edges to trim   ·   Alt + wheel to zoom at playhead   ·   "
+                    "Ctrl + wheel to pan   ·   Wheel over clips for A–Z")
         else:
             point = trim.draft.start if trim.left else trim.draft.end
             hint = f"{'Source in' if trim.left else 'Source out'}  {timecode(point, True)}"
-        self.write(hint, rect.x + 16, rect.bottom - 25, color=MUTED, font=self.small)
+        self.write(hint, rect.x + 16, rect.bottom - 25, color=MUTED, font=self.small, width=rect.width - 32)
 
     def draw_toolbar(self, width):
         mode = self.preferences.mode
         skips = self.preferences.active_skips
         arrow = skips["arrow"].label(mode)
-        ctrl_arrow = skips["ctrl_arrow"].label(mode)
+        shift_arrow = skips["shift_arrow"].label(mode)
         controls = (
             (f"Arrow {arrow}", 90, self.set_arrow_skip, True),
-            (f"Ctrl+Arrow {ctrl_arrow}", 112, lambda: self.set_arrow_skip(control=True), True),
+            (f"Shift+Arrow {shift_arrow}", 120, lambda: self.set_arrow_skip(shift=True), True),
             ("Undo (Ctrl+Z)", 92, self.history, bool(self.timeline.past)),
             ("Redo (Ctrl+Y)", 92, lambda: self.history(redo=True), bool(self.timeline.future)),
             ("Open project (Ctrl+O)", 139, self.load, True),
@@ -794,20 +872,17 @@ class Editor:
         self.button(f"Browse: {mode.value}", 12, 48, 150, self.cycle_browse_mode)
         self.button("Snap to edges: On" if self.preferences.snap_edges else "Snap to edges: Off",
                     170, 48, 133, self.toggle_snap)
+        self.button(f"Snap: {self.preferences.ruler_snap.value}", 311, 48, 135, self.cycle_ruler_snap)
         project = self.project_media
         label = f"Project · {project.video_format}" if project else "First clip sets the project format"
-        self.write(label, 317, 53, color=MUTED, width=width - 333)
+        self.write(label, 460, 53, color=MUTED, width=width - 476)
 
     def draw_status(self, width, y):
-        pending = list(dict.fromkeys(clip.source for clip in self.timeline.clips
-                                     if clip.source in self.index_jobs))
         progress = None
-        if pending:
-            path = next((path for path in pending if self.index_jobs[path].future.running()), pending[0])
-            status = self.index_jobs[path].status
-            count = f" · {len(pending)} files pending" if len(pending) > 1 else ""
-            progress = f"{status}{count} · {path.name}"
-        elif self.initial_preview is not None:
+        job = self.index_job
+        if job is not None and not job.cancelled.is_set() and not job.future.done():
+            progress = f"{job.status} · {job.path.name}"
+        elif self.initial_preview in self.frame_indexes and self.preview.loading:
             progress = f"Loading preview · {self.initial_preview.name}"
         action_width = width - 32
         if progress is not None:
@@ -868,7 +943,7 @@ class Editor:
             left_edge = left >= self.track.left and pos[0] - left < handle
             right_edge = right <= self.track.right and right - pos[0] <= handle
             if left_edge or right_edge:
-                if self.preferences.mode is not BrowseMode.SECONDS and clip.source not in self.frame_indexes:
+                if self.preferences.pointer_mode is not BrowseMode.SECONDS and clip.source not in self.frame_indexes:
                     self.notify(self.index_errors.get(clip.source, "Indexing frames for this clip…"), error=True)
                     return
                 self.pause()
@@ -878,6 +953,9 @@ class Editor:
             else:
                 self.drag = ("clip", index, pos)
 
+    def clip_edges(self):
+        return [start for _, _, start in self.timeline.spans()] + [self.timeline.duration]
+
     def scrub_to(self, x):
         self.scrub_x = x
         if not self.timeline.clips:
@@ -885,13 +963,13 @@ class Editor:
         duration = self.timeline.duration
         target = self.time_at(x)
         if self.preferences.snap_edges:
-            edges = [start for _, _, start in self.timeline.spans()] + [duration]
-            edge = nearest_point(edges, target)
+            edge = nearest_point(self.clip_edges(), target)
             if (self.view_start <= edge <= self.view_start + self.visible_duration
                     and abs(x - self.x_at(edge)) <= EDGE_PIXELS):
                 self.set_cursor(edge)
                 return
-        if self.preferences.mode is BrowseMode.SECONDS:
+        mode = self.preferences.pointer_mode
+        if mode is BrowseMode.SECONDS:
             second = min(round(target / SECOND), duration // SECOND)
             self.set_cursor(second * SECOND)
             return
@@ -901,7 +979,7 @@ class Editor:
             if error:
                 self.notify(error, error=True)
             return
-        points = self.browse_points(self.preferences.mode is BrowseMode.KEYFRAMES)
+        points = self.browse_points(mode is BrowseMode.KEYFRAMES)
         position = nearest_point(points, target)
         if position is not None:
             self.set_cursor(position)
@@ -922,11 +1000,12 @@ class Editor:
         trim = self.trim_drag
         clip = trim.original
         source = self.media[clip.source]
-        if self.preferences.mode is BrowseMode.SECONDS:
+        mode = self.preferences.pointer_mode
+        if mode is BrowseMode.SECONDS:
             points = range(0, source.duration, SECOND)
         else:
             index = self.frame_indexes[clip.source]
-            points = index.keyframes if self.preferences.mode is BrowseMode.KEYFRAMES else index.frames
+            points = index.keyframes if mode is BrowseMode.KEYFRAMES else index.frames
         delta = round((x - trim.x) * self.visible_duration / self.track.width) + trim.offset
         if trim.left:
             target = clip.start + delta
@@ -956,7 +1035,7 @@ class Editor:
         if direction and now >= self.next_edge_pan:
             self.next_edge_pan = now + 0.15
             interval = {BrowseMode.SECONDS: SECOND, BrowseMode.KEYFRAMES: SECOND // 4,
-                        BrowseMode.FRAMES: 1}[self.preferences.mode]
+                        BrowseMode.FRAMES: 1}[self.preferences.pointer_mode]
             step = max(interval, round(self.visible_duration / 10))
             duration = self.media[trim.original.source].duration
             trim.offset = max(-duration, min(duration, trim.offset + direction * step))
@@ -1002,16 +1081,16 @@ class Editor:
         if not amount or self.trim_drag is not None:
             return
         if self.timeline_area.collidepoint(pos):
-            if mods & pygame.KMOD_CTRL:
-                anchor = self.time_at(pos[0])
-                ratio = (anchor - self.view_start) / self.visible_duration
+            if mods & pygame.KMOD_ALT:
                 project = self.project_media
                 rate = project.frame_rate if project is not None else None
                 minimum = max(1, round(8 * SECOND / rate)) if rate else SECOND // 4
                 span = max(minimum, self.visible_duration * 1.25 ** -amount)
-                self.set_view(anchor - span * ratio, span)
-            elif mods & pygame.KMOD_SHIFT:
+                self.set_view(self.position - span / 2, span)
+            elif mods & pygame.KMOD_CTRL:
                 self.set_view(self.view_start - amount * self.visible_duration / 5, self.view_span)
+            elif mods & pygame.KMOD_SHIFT:
+                return
             elif self.category_rect.collidepoint(pos):
                 self.change_category(-amount)
             elif self.track.collidepoint(pos):
@@ -1021,9 +1100,9 @@ class Editor:
         elif self.bin_rows.collidepoint(pos):
             self.scroll = max(0, self.scroll - amount)
 
-    def step_cursor(self, direction, control):
+    def step_cursor(self, direction, shift):
         mode = self.preferences.mode
-        skip = self.preferences.active_skips["ctrl_arrow" if control else "arrow"]
+        skip = self.preferences.active_skips["shift_arrow" if shift else "arrow"]
         if mode is BrowseMode.SECONDS:
             points = range(0, self.timeline.duration + 1, SECOND)
         else:
@@ -1037,6 +1116,15 @@ class Editor:
         if position is not None:
             self.set_cursor(position)
 
+    def jump_to_clip_edge(self, direction):
+        edges = self.clip_edges()
+        if direction > 0:
+            index = bisect_right(edges, self.position)
+        else:
+            index = bisect_left(edges, self.position) - 1
+        if 0 <= index < len(edges):
+            self.set_cursor(edges[index])
+
     def key_down(self, key, mods):
         if self.trim_drag is not None:
             if key == pygame.K_ESCAPE:
@@ -1046,7 +1134,11 @@ class Editor:
         control = mods & pygame.KMOD_CTRL
         shift = mods & pygame.KMOD_SHIFT
         if key in (pygame.K_LEFT, pygame.K_RIGHT):
-            self.step_cursor(1 if key == pygame.K_RIGHT else -1, control)
+            direction = 1 if key == pygame.K_RIGHT else -1
+            if control:
+                self.jump_to_clip_edge(direction)
+            else:
+                self.step_cursor(direction, shift)
         elif control:
             if key == pygame.K_z:
                 self.history(redo=bool(shift))
@@ -1096,7 +1188,8 @@ class Editor:
     def close(self):
         self.preview.stop(clear=True)
         self.cancel_render.set()
-        self.cancel_index.set()
+        if self.index_job is not None:
+            self.index_job.cancel()
         self.index_workers.shutdown(wait=True, cancel_futures=True)
         self.workers.shutdown(wait=True, cancel_futures=True)
         if self.popup is not None:

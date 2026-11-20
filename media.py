@@ -1,7 +1,7 @@
 """FFmpeg probing and keyframe-aligned stream-copy export."""
 
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from functools import cached_property
@@ -11,6 +11,7 @@ import subprocess
 from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event, Thread
 
+from frame_index import FrameIndex, source_signature
 from timeline import SECOND, timecode
 
 
@@ -158,23 +159,20 @@ def check_compatible(sources):
                 raise ValueError(f"Audio track {index} has a different language in {source.path.name}.")
 
 
-@dataclass(frozen=True)
-class FrameIndex:
-    frames: tuple[int, ...]
-    keyframes: tuple[int, ...]
-
-
 def index_frames(source, cancelled, report=None):
+    signature = source_signature(source)
     # These codecs expose one presentation timestamp per picture in the demuxed packets.
     packet_codecs = {"h264", "hevc", "mpeg2video", "mpeg4", "mjpeg", "prores", "ffv1", "rawvideo"}
+    index = None
     if source.video.get("codec_name") in packet_codecs:
         index = read_frame_index(source, cancelled, report, packets=True)
-        if index and index.keyframes:
-            return index
-    index = read_frame_index(source, cancelled, report, packets=False)
+    if index is None or not index.keyframes:
+        index = read_frame_index(source, cancelled, report, packets=False)
     if index is None or not index.frames:
         raise ValueError(f"Could not find frame timestamps in {source.path.name}.")
-    return index
+    if signature != source_signature(source):
+        raise ValueError(f"{source.path.name} changed during indexing.")
+    return replace(index, signature=signature)
 
 
 def read_frame_index(source, cancelled, report, *, packets):
