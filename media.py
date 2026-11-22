@@ -18,6 +18,7 @@ from timeline import SECOND, timecode
 PROCESS_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 FFMPEG = ("ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin")
 FFPROBE = ("ffprobe", "-v", "error", "-of", "json")
+RENDER_FORMATS = {".mkv": "Matroska video", ".mp4": "MP4 video"}
 
 
 def seconds(microseconds):
@@ -352,17 +353,35 @@ def escape_metadata(value):
     return value
 
 
+def check_mp4(source, folder, cancelled):
+    # A zero-duration copy checks the installed muxer's stream support without copying footage.
+    try:
+        execute([*FFMPEG, "-i", str(source.path), "-t", "0", *source.maps, "-map_chapters", "-1",
+                 "-c", "copy", "format-check.mp4"], cwd=folder, cancelled=cancelled)
+    except RuntimeError as error:
+        if "not currently supported in container" in str(error) or "support is experimental" in str(error):
+            raise ValueError(f"MP4 cannot copy every stream from {source.path.name}. "
+                             f"Choose MKV to keep all streams.\n\n{error}") from error
+        raise
+
+
 def render(clips, media, destination, report, cancelled):
     if not clips:
         raise ValueError("Add clips to the timeline before rendering.")
     if destination.resolve() in media:
         raise ValueError("Choose an output path different from your source files.")
+    extension = destination.suffix.lower()
+    if extension not in RENDER_FORMATS:
+        raise ValueError("Use an .mkv or .mp4 output filename.")
 
     sources = [media[path] for path in dict.fromkeys(clip.source for clip in clips)]
     check_compatible(sources)
 
     with TemporaryDirectory(prefix="videdit-", dir=destination.parent) as temp:
         folder = Path(temp)
+        if extension == ".mp4":
+            report("Checking MP4 stream compatibility…")
+            check_mp4(sources[0], folder, cancelled)
         script = ["ffconcat version 1.0"]
         metadata = [";FFMETADATA1"]
         cursor = 0
@@ -386,18 +405,19 @@ def render(clips, media, destination, report, cancelled):
 
         (folder / "clips.ffconcat").write_text("\n".join(script) + "\n", encoding="ascii")
         (folder / "chapters.ffmeta").write_text("\n".join(metadata) + "\n", encoding="utf-8")
-        report("Writing MKV  •  copying video and every audio track")
+        report(f"Writing {extension[1:].upper()}  •  copying video and every audio track")
         audio_options = []
         if sources[0].audio and len(script) > 4:
             # Copied audio packets can straddle a video keyframe. Keep them in order at a seam.
             audio_options = ["-bsf:a", "setts=ts='if(eq(N,0),TS,max(TS,PREV_OUTDTS+1))'"]
+        output = f"output{extension}"
         execute([*FFMPEG, "-copyts", "-f", "concat", "-i", "clips.ffconcat", "-f", "ffmetadata", "-i",
                  "chapters.ffmeta", "-map", "0:v:0", "-map", "0:a?", "-map_chapters", "1",
-                 "-c", "copy", *audio_options, "-avoid_negative_ts", "disabled", "output.mkv"],
+                 "-c", "copy", *audio_options, "-avoid_negative_ts", "disabled", output],
                 cwd=folder, cancelled=cancelled)
         if cancelled.is_set():
             raise RuntimeError("Render cancelled.")
-        (folder / "output.mkv").replace(destination)
+        (folder / output).replace(destination)
 
     note = f"  •  {shifted} clip{'s' if shifted != 1 else ''} adjusted to keyframes" if shifted else ""
     return f"Exported {destination.name}{note}"

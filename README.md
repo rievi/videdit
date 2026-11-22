@@ -56,7 +56,7 @@ When clips are removed, the playhead follows the same surviving frame. If its cl
 
 ## Render
 
-Click **Render** to export an MKV. The exporter copies the video bitstream and every audio track, including multichannel audio. Joining files requires matching video settings and matching audio track layouts, codecs, and order.
+Click **Render** and choose MKV or MP4. The exporter copies the video bitstream and every audio track, including multichannel audio. MP4 requires codec support for every track in the installed FFmpeg. Choose MKV when a track cannot be copied to MP4. Joining files requires matching video settings and matching audio track layouts, codecs, and order.
 
 Stream-copy export starts at the usable video keyframe at or before each in-point and extends to the keyframe at or after the out-point, or to the end of the source. Adjacent selections can repeat footage around a cut between keyframes. A chapter starts at each rendered clip boundary. Its title uses the category, original filename, and actual copied source start time in whole seconds, such as `C recording.mkv 00:02:15`.
 

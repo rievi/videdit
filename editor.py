@@ -16,7 +16,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 import pygame
 
-from media import index_frames, micros, probe, render
+from media import RENDER_FORMATS, index_frames, micros, probe, render
 from preferences import ArrowSkip, BrowseMode, RulerSnap, load_preferences, preferences_path, save_preferences
 from preview import AUDIO_RATE, Preview, SIZE
 from timeline import (BrowsePoints, CATEGORIES, Clip, SECOND, Timeline, load_project, nearest_point,
@@ -502,13 +502,13 @@ class Editor:
             return
         self.pause()
         name = filedialog.asksaveasfilename(parent=self.root(), title="Render video",
-                                           defaultextension=".mkv", initialfile="export.mkv",
-                                           filetypes=[("Matroska video", "*.mkv")])
+                                           defaultextension="", initialfile="export",
+                                           filetypes=[(label, f"*{suffix}") for suffix, label in RENDER_FORMATS.items()])
         if not name:
             return
         path = Path(name).resolve()
-        if path.suffix.lower() != ".mkv":
-            self.notify("Use an .mkv output filename.", error=True, dialog=True)
+        if path.suffix.lower() not in RENDER_FORMATS:
+            self.notify("Use an .mkv or .mp4 output filename.", error=True, dialog=True)
             return
         self.notify("Preparing stream-copy export…")
         self.render_job = self.workers.submit(render, self.timeline.clips, self.media.copy(), path,
