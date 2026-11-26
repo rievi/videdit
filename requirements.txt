@@ -1,1 +1,2 @@
 pygame-ce>=2.5.8,<3
+av>=19,<20; python_version >= "3.12"

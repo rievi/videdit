@@ -23,6 +23,8 @@ Drag a clip by its body to reorder it. Drag either edge to trim it or restore av
 
 Preview playback uses the source's default audio track, or its first track when a default is unavailable.
 
+Still previews use PyAV for direct decoding when available. VidEdit falls back to the FFmpeg command for inputs it cannot preview directly, including rotated video and MPEG transport streams.
+
 Select a file under **Input files** and click **Delete (Del)** or press `Delete` to remove it and all its clips from the project. VidEdit releases its frame index from memory and the original file stays on disk.
 
 While playing, seeking with the ruler or arrow keys resumes playback when the new preview is ready. The timeline follows the playhead when it moves outside the visible range. Hold a ruler drag at either edge to keep panning in that direction.

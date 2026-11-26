@@ -9,6 +9,11 @@ from time import monotonic
 
 import pygame
 
+try:
+    import av
+except ImportError:
+    av = None
+
 from media import FFMPEG, PROCESS_FLAGS, seconds
 from timeline import SECOND
 
@@ -21,20 +26,83 @@ AUDIO_RATE = 48_000
 AUDIO_BYTES = AUDIO_RATE * 4 // 20  # 50 ms of signed 16-bit stereo.
 VIDEO_FILTER = ("scale=768:432:force_original_aspect_ratio=decrease:force_divisible_by=2,"
                 "pad=768:432:(ow-iw)/2:(oh-ih)/2,setsar=1")
+TRANSPORT_EXTENSIONS = {".ts", ".mts", ".m2t", ".m2ts"}
+
+
+def native_still(media, start, position, keyframe, exact, cancelled):
+    if cancelled.is_set():
+        return None
+    target = position + media.origin
+    try:
+        with av.open(str(media.path)) as container:
+            if container.format.name == "mpegts":
+                return None
+            stream = container.streams[media.video["index"]]
+            if stream.type != "video" or not stream.time_base:
+                return None
+            codec = stream.codec_context
+            if keyframe:
+                codec.thread_count = 1
+                codec.skip_frame = "NONKEY"
+            else:
+                codec.thread_count = 4
+                codec.thread_type = "AUTO"
+            if start:
+                offset = round((start + media.origin) / (SECOND * stream.time_base))
+                container.seek(offset, stream=stream)
+            for packet in container.demux(stream):
+                if cancelled.is_set():
+                    return None
+                for frame in packet.decode():
+                    if frame.pts is None or frame.time_base is None:
+                        continue
+                    timestamp = round(frame.pts * frame.time_base * SECOND)
+                    if timestamp < target - 2:
+                        continue
+                    if cancelled.is_set() or frame.rotation or (exact and timestamp > target + 2):
+                        return None
+                    return scale_native_still(frame)
+    except (av.FFmpegError, OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def scale_native_still(frame):
+    graph = av.filter.Graph()
+    graph.threads = 1
+    nodes = [graph.add_buffer(template=frame)]
+    for spec in VIDEO_FILTER.split(","):
+        name, _, options = spec.partition("=")
+        nodes.append(graph.add(name, options))
+    nodes.extend([graph.add("format", "pix_fmts=rgb24"), graph.add("buffersink")])
+    graph.link_nodes(*nodes)
+    graph.push(frame)
+    plane = graph.pull().planes[0]
+    row_bytes = SIZE[0] * 3
+    data = memoryview(plane)
+    if plane.line_size == row_bytes:
+        return bytes(data[:FRAME_BYTES])
+    return b"".join(data[start:start + row_bytes]
+                    for start in range(0, plane.line_size * SIZE[1], plane.line_size))
 
 
 class Decoder:
-    def __init__(self, args, chunk_size, limit, retry=None):
+    def __init__(self, args, chunk_size, limit, retry=None, *, decode=None):
         self.chunks = Queue(maxsize=limit)
         self.cancelled = Event()
         self.done = Event()
         self.lock = Lock()
         self.process = None
-        self.worker = Thread(target=self.read, args=(args, chunk_size, retry), daemon=True)
+        self.worker = Thread(target=self.read, args=(args, chunk_size, retry, decode), daemon=True)
         self.worker.start()
 
-    def read(self, args, chunk_size, retry):
+    def read(self, args, chunk_size, retry, decode):
         try:
+            if decode is not None:
+                data = decode(self.cancelled)
+                if data is not None and len(data) == chunk_size and not self.cancelled.is_set():
+                    self.chunks.put_nowait(data)
+                    return
             if not self.read_process(args, chunk_size) and retry is not None:
                 self.read_process(retry, chunk_size)
         except OSError:
@@ -173,7 +241,14 @@ class Preview:
             if start > 0 or keyframe:
                 retry = self.still_args(media, earlier, selection, keyframe=False)
         args = self.still_args(media, start + 2, selection, keyframe=keyframe)
-        self.still_jobs[key] = Decoder(args, FRAME_BYTES, 1, retry)
+        decode = None
+        if (av is not None and media.path.suffix.lower() not in TRANSPORT_EXTENSIONS
+                and (index is not None or position == 0)):
+            if not any(data.get("side_data_type") == "Display Matrix"
+                       for data in media.video.get("side_data_list", ())):
+                decode = lambda cancelled: native_still(media, start, position, keyframe,
+                                                        index is not None, cancelled)
+        self.still_jobs[key] = Decoder(args, FRAME_BYTES, 1, retry, decode=decode)
 
     @staticmethod
     def still_args(media, start, selection, *, keyframe):
