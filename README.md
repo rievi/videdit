@@ -4,6 +4,10 @@ VidEdit is a Python and Pygame video editor with one gapless timeline. FFmpeg ha
 
 ## Run
 
+For the packaged Windows build, keep `VidEdit.exe` wherever you want to run it and make sure `ffmpeg` and `ffprobe` are available on your `PATH`. The `build` folder is used when packaging the app. The executable includes the Python runtime and both still-preview decoders.
+
+### Run from source
+
 Install Python with Tkinter and put `ffmpeg` and `ffprobe` on your `PATH`. This app was tested with Python 3.14, Pygame CE 2.5.8, and FFmpeg 9.
 
 ```powershell
@@ -23,7 +27,16 @@ Drag a clip by its body to reorder it. Drag either edge to trim it or restore av
 
 Preview playback uses the source's default audio track, or its first track when a default is unavailable.
 
-Still previews use PyAV for direct decoding when available. VidEdit falls back to the FFmpeg command for inputs it cannot preview directly, including rotated video and MPEG transport streams.
+Use **−** and **+** beside the preview speed to change it by 0.05×, or click the multiplier to enter a value directly. The minimum is 0.05× and there is no maximum setting. The multiplier is saved with the project and applies to preview playback.
+
+Use **Still preview** in the preview panel to switch between **PyAV** and **Media Foundation**. The app shows which decoder is used when a frame falls back. Media Foundation uses Windows' software decoder for compatible sources. Video with reordered frames uses the existing PyAV or FFmpeg path. The choice is saved with the other browsing preferences.
+
+To bundle Media Foundation in a source build, compile its helper from a Visual Studio Developer PowerShell with the Windows SDK installed, then build with `VidEdit.spec`.
+
+```powershell
+New-Item -ItemType Directory -Path build -Force | Out-Null
+cl /nologo /O2 /MT /EHsc /Fobuild/mf-preview.obj /Febuild/mf-preview.exe native/mf_preview.cpp /link mfplat.lib mfreadwrite.lib mfuuid.lib ole32.lib propsys.lib
+```
 
 Select a file under **Input files** and click **Delete (Del)** or press `Delete` to remove it and all its clips from the project. VidEdit releases its frame index from memory and the original file stays on disk.
 

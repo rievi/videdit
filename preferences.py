@@ -8,6 +8,25 @@ from pathlib import Path
 
 from timeline import SECOND, write_json
 
+NORMAL_SPEED_STEPS = 20
+
+
+def playback_speed_text(steps):
+    whole, hundredths = divmod(steps * 5, 100)
+    return f"{whole}.{hundredths:02d}"
+
+
+def parse_playback_speed(value):
+    whole, _, fraction = value.strip().removesuffix("×").partition(".")
+    digits = whole + fraction
+    if not digits.isascii() or not digits.isdecimal() or len(fraction.rstrip("0")) > 2:
+        raise ValueError("Enter a positive multiplier in steps of 0.05.")
+    hundredths = int(whole or "0") * 100 + int(fraction[:2].ljust(2, "0"))
+    steps, remainder = divmod(hundredths, 5)
+    if not steps or remainder:
+        raise ValueError("Enter a positive multiplier in steps of 0.05.")
+    return steps
+
 
 class BrowseMode(Enum):
     KEYFRAMES = "Keyframes"
@@ -19,6 +38,11 @@ class RulerSnap(Enum):
     NONE = "None"
     KEYFRAMES = "Keyframes"
     SECONDS = "Seconds"
+
+
+class PreviewBackend(Enum):
+    PYAV = "PyAV"
+    MEDIA_FOUNDATION = "Media Foundation"
 
 
 @dataclass(frozen=True)
@@ -65,6 +89,8 @@ class BrowsePreferences:
         for mode in BrowseMode
     })
     ruler_snap: RulerSnap = RulerSnap.NONE
+    preview_backend: PreviewBackend = PreviewBackend.PYAV
+    preview_speed_steps: int = NORMAL_SPEED_STEPS
 
     @property
     def active_skips(self):
@@ -83,6 +109,8 @@ class BrowsePreferences:
             "browse_mode": self.mode.name.lower(),
             "snap_edges": self.snap_edges,
             "ruler_snap": self.ruler_snap.name.lower(),
+            "preview_backend": self.preview_backend.name.lower(),
+            "preview_speed_steps": self.preview_speed_steps,
             "skips": {mode.name.lower(): {name: skip.to_data() for name, skip in shortcuts.items()}
                       for mode, shortcuts in self.skips.items()},
         }
@@ -99,6 +127,14 @@ class BrowsePreferences:
             if selected_snap == snap.name.lower():
                 self.ruler_snap = snap
                 break
+        selected_backend = data.get("preview_backend")
+        for backend in PreviewBackend:
+            if selected_backend == backend.name.lower():
+                self.preview_backend = backend
+                break
+        speed = data.get("preview_speed_steps")
+        if type(speed) is int and speed >= 1:
+            self.preview_speed_steps = speed
         saved_skips = data.get("skips")
         for mode, shortcuts in self.skips.items():
             key = mode.name.lower()

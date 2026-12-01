@@ -2,6 +2,8 @@
 
 from bisect import bisect_right
 from collections import OrderedDict
+from fractions import Fraction
+from pathlib import Path
 from queue import Empty, Full, Queue
 import subprocess
 from threading import Event, Lock, Thread
@@ -15,6 +17,7 @@ except ImportError:
     av = None
 
 from media import FFMPEG, PROCESS_FLAGS, seconds
+from preferences import NORMAL_SPEED_STEPS, PreviewBackend
 from timeline import SECOND
 
 
@@ -27,6 +30,55 @@ AUDIO_BYTES = AUDIO_RATE * 4 // 20  # 50 ms of signed 16-bit stereo.
 VIDEO_FILTER = ("scale=768:432:force_original_aspect_ratio=decrease:force_divisible_by=2,"
                 "pad=768:432:(ow-iw)/2:(oh-ih)/2,setsar=1")
 TRANSPORT_EXTENSIONS = {".ts", ".mts", ".m2t", ".m2ts"}
+MF_PREVIEW = Path(__file__).resolve().with_name("mf-preview.exe")
+if not MF_PREVIEW.is_file():
+    MF_PREVIEW = MF_PREVIEW.parent / "build" / MF_PREVIEW.name
+
+
+def audio_tempo_filters(speed_steps):
+    rate = Fraction(speed_steps, NORMAL_SPEED_STEPS)
+    filters = []
+    while rate > 2:
+        filters.append("atempo=2")
+        rate /= 2
+    while rate < Fraction(1, 2):
+        filters.append("atempo=0.5")
+        rate *= 2
+    if rate != 1:
+        filters.append(f"atempo={float(rate):.12g}")
+    return filters
+
+
+def media_foundation_still(media, position, keyframe, exact, cancelled):
+    # The Source Reader can return misaligned samples with reordering or unfamiliar timelines.
+    if (cancelled.is_set() or not MF_PREVIEW.is_file() or media.origin != 0
+            or media.video.get("has_b_frames") != 0
+            or media.video.get("codec_name") not in {"h264", "hevc"}
+            or media.path.suffix.lower() not in {".mp4", ".m4v", ".mov", ".mkv"}
+            or media.video.get("field_order") not in {None, "progressive", "unknown"}):
+        return None
+    width, height = media.resolution
+    factor = min(SIZE[0] / width, SIZE[1] / height)
+    width = max(2, round(width * factor / 2) * 2)
+    height = max(2, round(height * factor / 2) * 2)
+    seek = position + 5_000 if position and keyframe else position
+    args = [str(MF_PREVIEW), str(media.path), str(position * 10), str(seek * 10),
+            str(int(exact)), str(width), str(height)]
+    try:
+        with subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, creationflags=PROCESS_FLAGS) as process:
+            deadline = monotonic() + 2
+            while not cancelled.is_set() and monotonic() < deadline:
+                try:
+                    data, _ = process.communicate(timeout=0.05)
+                except subprocess.TimeoutExpired:
+                    continue
+                return data if process.returncode == 0 and len(data) == FRAME_BYTES else None
+            if process.poll() is None:
+                process.kill()
+    except OSError:
+        pass
+    return None
 
 
 def native_still(media, start, position, keyframe, exact, cancelled):
@@ -93,16 +145,20 @@ class Decoder:
         self.done = Event()
         self.lock = Lock()
         self.process = None
+        self.backend = "FFmpeg"
         self.worker = Thread(target=self.read, args=(args, chunk_size, retry, decode), daemon=True)
         self.worker.start()
 
     def read(self, args, chunk_size, retry, decode):
         try:
             if decode is not None:
-                data = decode(self.cancelled)
-                if data is not None and len(data) == chunk_size and not self.cancelled.is_set():
-                    self.chunks.put_nowait(data)
-                    return
+                result = decode(self.cancelled)
+                if result is not None:
+                    data, backend = result
+                    if len(data) == chunk_size and not self.cancelled.is_set():
+                        self.backend = backend
+                        self.chunks.put_nowait(data)
+                        return
             if not self.read_process(args, chunk_size) and retry is not None:
                 self.read_process(retry, chunk_size)
         except OSError:
@@ -148,9 +204,11 @@ class Preview:
     def __init__(self):
         self.video = self.audio = None
         self.frame = None
+        self.frame_backend = None
         self.clock = None
         self.frame_index = -1
         self.length = 0
+        self.speed_steps = NORMAL_SPEED_STEPS
         self.stills = OrderedDict()
         self.still_jobs = {}
         self.still = None
@@ -175,6 +233,7 @@ class Preview:
         self.warm_stills = ()
         if clear:
             self.frame = None
+            self.frame_backend = None
 
     def discard(self, paths):
         if self.still is not None and self.still[0] in paths:
@@ -183,13 +242,13 @@ class Preview:
             if key[0] in paths:
                 del self.stills[key]
 
-    def show(self, media, position, *, index=None, warm=False):
+    def show(self, media, position, *, index=None, warm=False, backend=PreviewBackend.PYAV):
         self.stop_playback()
-        target = media, position, index
+        target = media, position, index, backend
         key = self.still_key(target)
         if key == self.still and not self.still_failed:
             if key in self.stills:
-                self.frame = self.stills[key]
+                self.frame, self.frame_backend = self.stills[key]
             return
         self.still = key
         self.still_failed = False
@@ -201,7 +260,7 @@ class Preview:
             if before >= 0 and keys[before] == position:
                 before -= 1
             neighbors = keys[max(0, before):before + 1] + keys[after:after + 1]
-            self.warm_stills = tuple((media, neighbor, index) for neighbor in neighbors)
+            self.warm_stills = tuple((media, neighbor, index, backend) for neighbor in neighbors)
         pending = {key}
         if key in self.stills:
             pending.update(self.still_key(still) for still in self.warm_stills)
@@ -209,21 +268,21 @@ class Preview:
             self.still_jobs.pop(obsolete).stop()
         if key in self.stills:
             self.stills.move_to_end(key)
-            self.frame = self.stills[key]
+            self.frame, self.frame_backend = self.stills[key]
             self.warm_cache()
         else:
             self.load_still(target)
 
     @staticmethod
     def still_key(target):
-        media, position, index = target
-        return media.path, position, index is not None
+        media, position, index, backend = target
+        return media.path, position, index is not None, backend
 
     def load_still(self, target):
         key = self.still_key(target)
         if key in self.stills or key in self.still_jobs:
             return
-        media, position, index = target
+        media, position, index, backend = target
         start = position
         keyframe = False
         retry = None
@@ -242,12 +301,19 @@ class Preview:
                 retry = self.still_args(media, earlier, selection, keyframe=False)
         args = self.still_args(media, start + 2, selection, keyframe=keyframe)
         decode = None
-        if (av is not None and media.path.suffix.lower() not in TRANSPORT_EXTENSIONS
-                and (index is not None or position == 0)):
-            if not any(data.get("side_data_type") == "Display Matrix"
-                       for data in media.video.get("side_data_list", ())):
-                decode = lambda cancelled: native_still(media, start, position, keyframe,
-                                                        index is not None, cancelled)
+        rotated = any(data.get("side_data_type") == "Display Matrix"
+                      for data in media.video.get("side_data_list", ()))
+        if not rotated and (index is not None or position == 0):
+            def decode(cancelled):
+                if backend is PreviewBackend.MEDIA_FOUNDATION:
+                    data = media_foundation_still(media, position, keyframe, index is not None, cancelled)
+                    if data is not None:
+                        return data, backend.value
+                if av is not None and media.path.suffix.lower() not in TRANSPORT_EXTENSIONS:
+                    data = native_still(media, start, position, keyframe, index is not None, cancelled)
+                    if data is not None:
+                        return data, PreviewBackend.PYAV.value
+                return None
         self.still_jobs[key] = Decoder(args, FRAME_BYTES, 1, retry, decode=decode)
 
     @staticmethod
@@ -268,21 +334,22 @@ class Preview:
         for key, decoder in tuple(self.still_jobs.items()):
             frame = decoder.take()
             if frame is not None and len(frame) == FRAME_BYTES:
-                self.stills[key] = pygame.image.frombytes(frame, SIZE, "RGB")
+                self.stills[key] = pygame.image.frombytes(frame, SIZE, "RGB"), decoder.backend
                 if len(self.stills) > STILL_CACHE_SIZE:
                     self.stills.popitem(last=False)
                 del self.still_jobs[key]
                 if key == self.still:
-                    self.frame = self.stills[key]
+                    self.frame, self.frame_backend = self.stills[key]
                     self.warm_cache()
             elif decoder.done.is_set() and decoder.chunks.empty():
                 del self.still_jobs[key]
                 if key == self.still:
                     self.still_failed = True
 
-    def start(self, media, start, length, index=None):
+    def start(self, media, start, length, index=None, *, speed_steps=NORMAL_SPEED_STEPS):
         self.stop()
         self.length = length
+        self.speed_steps = speed_steps
         self.frame_index = -1
         seek = start
         if index is not None:
@@ -290,16 +357,36 @@ class Preview:
             seek = index.keyframes[key] if key >= 0 else 0
         offset = start - seek
         base = [*FFMPEG, "-ss", seconds(seek), "-i", str(media.path)]
-        video = [*base, "-map", f"0:{media.video['index']}", "-an", "-sn", "-t", seconds(length)]
-        filters = f"fps={FPS}:start_time=0:round=up,{VIDEO_FILTER}"
-        if offset:
-            filters = f"trim=start={seconds(max(0, offset - 2))},setpts=PTS-STARTPTS,{filters}"
-        video += ["-vf", filters, "-threads", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
+        wall_length = length * NORMAL_SPEED_STEPS // speed_steps
+        single_frame = wall_length * FPS < SECOND
+        retimed = speed_steps != NORMAL_SPEED_STEPS
+        video = [*base, "-map", f"0:{media.video['index']}", "-an", "-sn"]
+        filters = []
+        if offset or (retimed and not single_frame):
+            trim = f"trim=start={seconds(max(0, offset - 2))}"
+            if retimed and not single_frame:
+                trim += f":end={seconds(offset + length)}"
+            filters.extend([trim, "setpts=PTS-STARTPTS"])
+        if single_frame:
+            video += ["-frames:v", "1"]
+        else:
+            video += ["-t", seconds(wall_length)]
+            if retimed:
+                filters.append(f"setpts=PTS*{NORMAL_SPEED_STEPS}/{speed_steps}")
+            filters.append(f"fps={FPS}:start_time=0:round=up")
+        filters.append(VIDEO_FILTER)
+        video += ["-vf", ",".join(filters), "-threads", "1", "-pix_fmt", "rgb24",
+                  "-f", "rawvideo", "pipe:1"]
         self.video = Decoder(video, FRAME_BYTES, 8)
-        if length and self.channel is not None and media.audio_preview is not None:
-            audio = [*base, "-t", seconds(length), "-map", f"0:{media.audio_preview}", "-vn", "-sn"]
-            if offset:
-                audio += ["-af", f"atrim=start={seconds(offset)},asetpts=PTS-STARTPTS"]
+        if wall_length and (not single_frame or not retimed) and self.channel is not None and media.audio_preview is not None:
+            audio = [*base, "-t", seconds(wall_length), "-map", f"0:{media.audio_preview}", "-vn", "-sn"]
+            if offset or retimed:
+                filters = [f"atrim=start={seconds(offset)}:end={seconds(offset + length)}", "asetpts=PTS-STARTPTS"]
+                filters.extend(audio_tempo_filters(speed_steps))
+                if retimed:
+                    # A tempo filter can shorten the last audio block on a short span.
+                    filters.append(f"apad=whole_dur={seconds(wall_length)}")
+                audio += ["-af", ",".join(filters)]
             audio += ["-ac", "2", "-ar", str(AUDIO_RATE), "-f", "s16le", "pipe:1"]
             self.audio = Decoder(audio, AUDIO_BYTES, 6)
 
@@ -343,4 +430,4 @@ class Preview:
             samples = self.audio.take()
             if samples:
                 self.channel.queue(pygame.mixer.Sound(buffer=samples))
-        return min(elapsed, self.length)
+        return min(elapsed * self.speed_steps // NORMAL_SPEED_STEPS, self.length)

@@ -17,7 +17,8 @@ os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 import pygame
 
 from media import RENDER_FORMATS, index_frames, micros, probe, render
-from preferences import ArrowSkip, BrowseMode, RulerSnap, load_preferences, preferences_path, save_preferences
+from preferences import (ArrowSkip, BrowseMode, PreviewBackend, RulerSnap, load_preferences,
+                         parse_playback_speed, playback_speed_text, preferences_path, save_preferences)
 from preview import AUDIO_RATE, Preview, SIZE
 from timeline import (BrowsePoints, CATEGORIES, Clip, SECOND, Timeline, load_project, nearest_point,
                       save_project, timecode)
@@ -197,6 +198,36 @@ class Editor:
     def toggle_snap(self):
         self.preferences.snap_edges = not self.preferences.snap_edges
         self.save_browsing_defaults()
+
+    def toggle_preview_backend(self):
+        self.preferences.preview_backend = (PreviewBackend.MEDIA_FOUNDATION
+                                            if self.preferences.preview_backend is PreviewBackend.PYAV
+                                            else PreviewBackend.PYAV)
+        self.save_browsing_defaults()
+        if not self.playing:
+            self.refresh_preview()
+
+    def set_preview_speed(self, steps):
+        if steps < 1 or steps == self.preferences.preview_speed_steps:
+            return
+        self.preferences.preview_speed_steps = steps
+        self.save_browsing_defaults()
+        if self.playing:
+            self.play_span(self.position)
+
+    def edit_preview_speed(self):
+        resume = self.playing
+        self.pause()
+        value = simpledialog.askstring("Preview speed", "Multiplier in steps of 0.05",
+                                       initialvalue=playback_speed_text(self.preferences.preview_speed_steps),
+                                       parent=self.root())
+        if value is not None:
+            try:
+                self.set_preview_speed(parse_playback_speed(value))
+            except ValueError:
+                self.notify("Enter a positive preview speed in steps of 0.05.", error=True)
+        if resume:
+            self.toggle_play()
 
     def cycle_ruler_snap(self):
         options = tuple(RulerSnap)
@@ -550,7 +581,9 @@ class Editor:
                              and (clip_end is None or frames[frame + 1] < clip_end)):
                 frame = min(frame + 1, len(frames) - 1)
             target = frames[frame]
-        self.preview.show(self.media[path], target, index=index, warm=self.preferences.mode is BrowseMode.KEYFRAMES)
+        self.preview.show(self.media[path], target, index=index,
+                          warm=self.preferences.mode is BrowseMode.KEYFRAMES,
+                          backend=self.preferences.preview_backend)
 
     def refresh_preview(self):
         self.playing = self.played_to_end = False
@@ -581,7 +614,8 @@ class Editor:
         self.play_end = start + clip.length
         self.follow_playhead(position)
         self.preview.start(self.media[clip.source], clip.start + position - start,
-                           self.play_end - position, self.frame_indexes.get(clip.source))
+                           self.play_end - position, self.frame_indexes.get(clip.source),
+                           speed_steps=self.preferences.preview_speed_steps)
 
     def toggle_play(self):
         if self.playing:
@@ -710,6 +744,15 @@ class Editor:
     def draw_preview(self, rect):
         self.panel(rect)
         self.write("Video preview", rect.x + 15, rect.y + 14, font=self.heading)
+        steps = self.preferences.preview_speed_steps
+        speed_y = rect.y + 10
+        self.button("−", rect.right - 326, speed_y, 26,
+                    lambda: self.set_preview_speed(steps - 1), enabled=steps > 1)
+        self.button(f"{playback_speed_text(steps)}×", rect.right - 296, speed_y, 64, self.edit_preview_speed)
+        self.button("+", rect.right - 228, speed_y, 26, lambda: self.set_preview_speed(steps + 1))
+        backend = self.preferences.preview_backend
+        self.button(f"Still preview: {backend.value}", rect.right - 194, rect.y + 10, 182,
+                    self.toggle_preview_backend)
         video = pygame.Rect(rect.x + 12, rect.y + 48, rect.width - 24, rect.height - 98)
         pygame.draw.rect(self.screen, "#080b10", video, border_radius=6)
         if self.preview.frame is not None:
@@ -731,7 +774,15 @@ class Editor:
         self.button("Pause (Space)" if self.playing else "Play (Space)", rect.x + 12, bottom, 108,
                     self.toggle_play, enabled=bool(self.timeline.clips))
         stamp = f"{timecode(self.position, True)} / {timecode(self.timeline.duration, True)}"
-        self.write(stamp, rect.x + 136, bottom + 5, font=self.mono, width=rect.width - 150)
+        stamp_width = rect.width - 150
+        actual = self.preview.frame_backend
+        if (not self.playing and self.preview.still is not None and actual
+                and actual != backend.value and not self.preview.loading and not self.preview.failed):
+            label = f"Using {actual}"
+            width = self.small.size(label)[0]
+            self.write(label, rect.right - width - 12, bottom + 7, font=self.small, color=MUTED)
+            stamp_width -= width + 12
+        self.write(stamp, rect.x + 136, bottom + 5, font=self.mono, width=stamp_width)
 
     def draw_ruler(self, end):
         pixels_per_second = self.track.width * SECOND / self.visible_duration
