@@ -27,9 +27,15 @@ Drag a clip by its body to reorder it. Drag either edge to trim it or restore av
 
 Preview playback uses the source's default audio track, or its first track when a default is unavailable.
 
+When the playhead settles while paused, VidEdit prepares the video and audio buffers for playback. During playback it prepares the next clip shortly before the cut. Pausing preserves the current playback streams, and seeks within their retained samples can reuse them in either direction.
+
 Use **−** and **+** beside the preview speed to change it by 0.05×, or click the multiplier to enter a value directly. The minimum is 0.05× and there is no maximum setting. The multiplier is saved with the project and applies to preview playback.
 
 Use **Still preview** in the preview panel to switch between **PyAV** and **Media Foundation**. The app shows which decoder is used when a frame falls back. Media Foundation uses Windows' software decoder for compatible sources. Video with reordered frames uses the existing PyAV or FFmpeg path. The choice is saved with the other browsing preferences.
+
+Both still-preview decoders keep their readers open across requests and reuse decoding within a group of pictures during forward browsing. Click the resolution button beside the preview time display to choose a preview resolution from 320×180 through 1920×1080 (768×432 by default). This setting applies to still previews and playback and is saved in the project and browsing defaults.
+
+Predictive caching prepares upcoming still previews in the background based on your latest navigation direction, browse mode, arrow skips, and clip boundaries. It also anticipates nearby scrubbing positions and reversals. Both still-preview decoders use the cache, which limits the number of stored frames according to the preview resolution.
 
 To bundle Media Foundation in a source build, compile its helper from a Visual Studio Developer PowerShell with the Windows SDK installed, then build with `VidEdit.spec`.
 

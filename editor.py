@@ -17,9 +17,9 @@ os.environ.setdefault("PYGAME_HIDE_SUPPORT_PROMPT", "1")
 import pygame
 
 from media import RENDER_FORMATS, index_frames, micros, probe, render
-from preferences import (ArrowSkip, BrowseMode, PreviewBackend, RulerSnap, load_preferences,
+from preferences import (PREVIEW_SIZES, ArrowSkip, BrowseMode, PreviewBackend, RulerSnap, load_preferences,
                          parse_playback_speed, playback_speed_text, preferences_path, save_preferences)
-from preview import AUDIO_RATE, Preview, SIZE
+from preview import AUDIO_RATE, PlaybackRequest, Preview
 from timeline import (BrowsePoints, CATEGORIES, Clip, SECOND, Timeline, load_project, nearest_point,
                       save_project, timecode)
 
@@ -72,6 +72,23 @@ class ArrowSkipDialog(simpledialog.Dialog):
         return True
 
 
+class PreviewResolutionDialog(simpledialog.Dialog):
+    def __init__(self, parent, size):
+        self.size = size
+        super().__init__(parent, "Preview resolution")
+
+    def body(self, master):
+        ttk.Label(master, text="Preview resolution").grid(row=0, column=0, sticky="w", padx=6)
+        self.combo = ttk.Combobox(master, state="readonly", width=18,
+                                  values=[f"{w} × {h} ({h}p)" for w, h in PREVIEW_SIZES])
+        self.combo.grid(row=0, column=1, sticky="w", padx=6)
+        self.combo.current(PREVIEW_SIZES.index(self.size))
+        return self.combo
+
+    def apply(self):
+        self.result = PREVIEW_SIZES[self.combo.current()]
+
+
 @dataclass
 class Button:
     rect: pygame.Rect
@@ -119,8 +136,10 @@ class Editor:
         self.project = None
         self.source = self.selected = None
         self.position = self.scroll = 0
+        self.preview_motion = "arrow", 1
         self.preferences_path = preferences_path()
         self.preferences = load_preferences(self.preferences_path)
+        self.preview.set_size(self.preferences.preview_size)
         self.playing = self.played_to_end = False
         self.play_start = self.play_end = 0
         self.drag = self.drop_slot = None
@@ -180,6 +199,8 @@ class Editor:
                 return
             skips[name] = ArrowSkip(*dialog.result)
         self.save_browsing_defaults()
+        if not self.playing:
+            self.refresh_preview()
 
     def save_browsing_defaults(self):
         if self.project is None:
@@ -214,6 +235,8 @@ class Editor:
         self.save_browsing_defaults()
         if self.playing:
             self.play_span(self.position)
+        else:
+            self.refresh_preview()
 
     def edit_preview_speed(self):
         resume = self.playing
@@ -229,10 +252,25 @@ class Editor:
         if resume:
             self.toggle_play()
 
+    def choose_preview_size(self):
+        resume = self.playing
+        self.pause()
+        dialog = PreviewResolutionDialog(self.root(), self.preferences.preview_size)
+        if dialog.result is not None and dialog.result != self.preferences.preview_size:
+            self.preferences.preview_size = dialog.result
+            self.preview.set_size(dialog.result)
+            self.save_browsing_defaults()
+            if not resume:
+                self.refresh_preview()
+        if resume:
+            self.toggle_play()
+
     def cycle_ruler_snap(self):
         options = tuple(RulerSnap)
         self.preferences.ruler_snap = options[(options.index(self.preferences.ruler_snap) + 1) % len(options)]
         self.save_browsing_defaults()
+        if not self.playing:
+            self.refresh_preview()
 
     @property
     def inputs(self):
@@ -299,7 +337,7 @@ class Editor:
             self.scrub_to(self.scrub_x)
         if not self.playing:
             current = self.timeline.at(min(self.position, self.timeline.duration - 1))
-            if path == (current[1].source if current is not None else self.source):
+            if on_timeline or path == (current[1].source if current is not None else self.source):
                 self.refresh_preview()
 
     def browse_points(self, keyframes):
@@ -511,6 +549,7 @@ class Editor:
             return
         self.project = path
         self.preferences = preferences
+        self.preview_motion = "arrow", 1
         self.source = next(iter(self.inputs), None)
         self.input_focus = not self.timeline.clips
         self.selected = None
@@ -524,6 +563,7 @@ class Editor:
         self.drag = self.drop_slot = self.trim_drag = self.trim_x = self.scrub_x = None
         self.preview.stop(clear=True)
         self.preview.stills.clear()
+        self.preview.set_size(self.preferences.preview_size)
         self.set_view(0)
         self.refresh_preview()
         self.notify(f"Opened {path.name}.")
@@ -560,18 +600,20 @@ class Editor:
             except (OSError, ValueError, RuntimeError) as error:
                 self.notify(str(error), error=True, dialog=True)
 
-    def set_cursor(self, position):
+    def set_cursor(self, position, *, navigation="pointer"):
         position = max(0, min(position, self.timeline.duration))
         self.follow_playhead(position)
         if position == self.position and not self.played_to_end:
             return
+        if position != self.position:
+            self.preview_motion = navigation, 1 if position > self.position else -1
         self.position = position
         if self.playing:
             self.play_span(position)
         else:
             self.refresh_preview()
 
-    def show_frame(self, path, target, clip_start=0, clip_end=None):
+    def frame_target(self, path, target, clip_start=0, clip_end=None):
         index = self.frame_indexes.get(path)
         if index and index.frames:
             frames = index.frames
@@ -581,41 +623,93 @@ class Editor:
                              and (clip_end is None or frames[frame + 1] < clip_end)):
                 frame = min(frame + 1, len(frames) - 1)
             target = frames[frame]
-        self.preview.show(self.media[path], target, index=index,
+        return self.media[path], target, index
+
+    def show_frame(self, target, *, predictions=None):
+        media, position, index = target
+        self.preview.show(media, position, index=index, predictions=predictions,
                           warm=self.preferences.mode is BrowseMode.KEYFRAMES,
                           backend=self.preferences.preview_backend)
+
+    def timeline_frame(self, position):
+        duration = self.timeline.duration
+        target = min(position, max(0, duration - 1))
+        hit = self.timeline.at(target)
+        if hit is not None:
+            _, clip, start = hit
+            source_position = clip.start + target - start
+            if clip.source not in self.frame_indexes and position == duration:
+                source_position = max(clip.start, source_position - 50_000)
+            return self.frame_target(clip.source, source_position, clip.start, clip.end)
+        return None
+
+    def predicted_frames(self):
+        action, direction = self.preview_motion
+        alternatives = tuple(other for other in ("arrow", "shift", "edge", "pointer") if other != action)
+        seen = {self.position}
+        # Continue the latest navigation in its current direction first.
+        forward = self.position
+        for _ in range(2):
+            forward = self.navigation_position(forward, direction, action)
+            if forward is None:
+                break
+            seen.add(forward)
+            yield self.timeline_frame(forward)
+        # Also cover a reversal and the other available navigation shortcuts.
+        for candidate_direction, candidate_actions in ((-direction, (action,)),
+                                                       (direction, alternatives),
+                                                       (-direction, alternatives)):
+            for candidate_action in candidate_actions:
+                position = self.navigation_position(self.position, candidate_direction, candidate_action)
+                if position is not None and position not in seen:
+                    seen.add(position)
+                    yield self.timeline_frame(position)
+        for _ in range(self.preview.prediction_limit):
+            if forward is None:
+                break
+            forward = self.navigation_position(forward, direction, action)
+            if forward is not None and forward not in seen:
+                seen.add(forward)
+                yield self.timeline_frame(forward)
 
     def refresh_preview(self):
         self.playing = self.played_to_end = False
         duration = self.timeline.duration
         self.position = max(0, min(self.position, duration))
-        target = min(self.position, max(0, duration - 1))
-        hit = self.timeline.at(target)
-        if hit is not None:
-            _, clip, start = hit
-            source_position = clip.start + target - start
-            if clip.source not in self.frame_indexes and self.position == duration:
-                source_position = max(clip.start, source_position - 50_000)
-            self.show_frame(clip.source, source_position, clip.start, clip.end)
+        target = self.timeline_frame(self.position)
+        if target is not None:
+            self.show_frame(target, predictions=(frame for frame in self.predicted_frames() if frame is not None))
         elif self.source is not None:
-            self.show_frame(self.source, 0)
+            self.show_frame(self.frame_target(self.source, 0))
         else:
             self.preview.stop(clear=True)
+        span = self.playback_span(0 if self.position == duration else self.position)
+        self.preview.plan_playback(span[0] if span is not None else None)
 
-    def play_span(self, position):
+    def playback_span(self, position):
         hit = self.timeline.at(position)
         if hit is None:
+            return None
+        _, clip, start = hit
+        end = start + clip.length
+        request = PlaybackRequest.create(self.media[clip.source], clip.start + position - start,
+                                         end - position, self.frame_indexes.get(clip.source),
+                                         speed_steps=self.preferences.preview_speed_steps)
+        return request, end
+
+    def play_span(self, position):
+        span = self.playback_span(position)
+        if span is None:
             self.position = self.timeline.duration
             self.refresh_preview()
             self.played_to_end = True
             return
-        _, clip, start = hit
+        request, self.play_end = span
         self.play_start = self.position = position
-        self.play_end = start + clip.length
         self.follow_playhead(position)
-        self.preview.start(self.media[clip.source], clip.start + position - start,
-                           self.play_end - position, self.frame_indexes.get(clip.source),
-                           speed_steps=self.preferences.preview_speed_steps)
+        self.preview.play(request)
+        following = self.playback_span(self.play_end)
+        self.preview.plan_playback(following[0] if following is not None else None)
 
     def toggle_play(self):
         if self.playing:
@@ -629,6 +723,9 @@ class Editor:
 
     def pause(self):
         if self.playing:
+            elapsed = self.preview.update()
+            self.position = min(self.play_end, self.play_start + elapsed)
+            self.follow_playhead(self.position)
             self.refresh_preview()
 
     def poll_initial_preview(self):
@@ -720,6 +817,8 @@ class Editor:
         self.rows = []
         if not self.inputs:
             self.write("No videos imported", self.bin_rows.x + 4, self.bin_rows.y + 5, color=MUTED)
+        used_sources = {clip.source for clip in self.timeline.clips}
+        status_width = self.small.size("Unused")[0]
         for index, path in enumerate(self.inputs[self.scroll:self.scroll + row_count]):
             info = self.media[path]
             row = pygame.Rect(self.bin_rows.x, self.bin_rows.y + index * 62, self.bin_rows.width, 58)
@@ -728,7 +827,11 @@ class Editor:
             if path == self.source:
                 color = ACCENT if self.input_focus else MUTED
                 pygame.draw.rect(self.screen, color, row, width=1, border_radius=6)
-            self.write(path.name, row.x + 10, row.y + 3, width=row.width - 20)
+            used = path in used_sources
+            status = "Used" if used else "Unused"
+            self.write(path.name, row.x + 10, row.y + 3, width=row.width - 28 - status_width)
+            self.write(status, row.right - 10 - self.small.size(status)[0], row.y + 5,
+                       color=ACCENT if used else MUTED, font=self.small)
             color = MUTED if self.can_add(path) else ERROR
             self.write(info.video_format, row.x + 10, row.y + 22, color=color, font=self.small,
                        width=row.width - 20)
@@ -756,8 +859,9 @@ class Editor:
         video = pygame.Rect(rect.x + 12, rect.y + 48, rect.width - 24, rect.height - 98)
         pygame.draw.rect(self.screen, "#080b10", video, border_radius=6)
         if self.preview.frame is not None:
-            scale = min(video.width / SIZE[0], video.height / SIZE[1])
-            size = tuple(max(1, round(value * scale)) for value in SIZE)
+            width, height = self.preview.frame.get_size()
+            scale = min(video.width / width, video.height / height)
+            size = tuple(max(1, round(value * scale)) for value in (width, height))
             if getattr(self, "scaled_key", None) != (self.preview.frame, size):
                 self.scaled_key = (self.preview.frame, size)
                 self.scaled_frame = pygame.transform.smoothscale(self.preview.frame, size)
@@ -774,15 +878,19 @@ class Editor:
         self.button("Pause (Space)" if self.playing else "Play (Space)", rect.x + 12, bottom, 108,
                     self.toggle_play, enabled=bool(self.timeline.clips))
         stamp = f"{timecode(self.position, True)} / {timecode(self.timeline.duration, True)}"
-        stamp_width = rect.width - 150
         actual = self.preview.frame_backend
         if (not self.playing and self.preview.still is not None and actual
                 and actual != backend.value and not self.preview.loading and not self.preview.failed):
             label = f"Using {actual}"
             width = self.small.size(label)[0]
-            self.write(label, rect.right - width - 12, bottom + 7, font=self.small, color=MUTED)
-            stamp_width -= width + 12
-        self.write(stamp, rect.x + 136, bottom + 5, font=self.mono, width=stamp_width)
+            plate = pygame.Rect(video.x + 8, video.y + 8, width + 16, 26)
+            pygame.draw.rect(self.screen, BG, plate, border_radius=6)
+            self.write(label, plate.centerx, plate.centery, font=self.small, color=MUTED, center=True)
+        width, height = self.preferences.preview_size
+        self.button(f"{width}×{height}", rect.right - 108, bottom, 96, self.choose_preview_size)
+        stamp_width = rect.width - 252
+        stamp_font = self.mono if self.mono.size(stamp)[0] <= stamp_width else self.small
+        self.write(stamp, rect.x + 136, bottom + 5, font=stamp_font, width=stamp_width)
 
     def draw_ruler(self, end):
         pixels_per_second = self.track.width * SECOND / self.visible_duration
@@ -1074,7 +1182,7 @@ class Editor:
             draft = replace(clip, end=cut)
         if draft != trim.draft:
             trim.draft = draft
-            self.show_frame(clip.source, cut if trim.left else cut - 1)
+            self.show_frame(self.frame_target(clip.source, cut if trim.left else cut - 1))
 
     def pan_at_trim_edge(self):
         trim = self.trim_drag
@@ -1151,7 +1259,7 @@ class Editor:
         elif self.bin_rows.collidepoint(pos):
             self.scroll = max(0, self.scroll - amount)
 
-    def step_cursor(self, direction, shift):
+    def step_position(self, position, direction, shift):
         mode = self.preferences.mode
         skip = self.preferences.active_skips["shift_arrow" if shift else "arrow"]
         if mode is BrowseMode.SECONDS:
@@ -1159,22 +1267,39 @@ class Editor:
         else:
             points = self.browse_points(mode is BrowseMode.KEYFRAMES)
         if skip.time_based:
-            first = bisect_right(points, self.position) if direction > 0 else 0
-            last = len(points) if direction > 0 else bisect_left(points, self.position)
-            position = nearest_point(points, self.position + skip.amount * direction, first, last)
-        else:
-            position = points.step(self.position, skip.amount * direction)
-        if position is not None:
-            self.set_cursor(position)
+            first = bisect_right(points, position) if direction > 0 else 0
+            last = len(points) if direction > 0 else bisect_left(points, position)
+            return nearest_point(points, position + skip.amount * direction, first, last)
+        return points.step(position, skip.amount * direction)
 
-    def jump_to_clip_edge(self, direction):
+    def step_cursor(self, direction, shift):
+        position = self.step_position(self.position, direction, shift)
+        if position is not None:
+            self.set_cursor(position, navigation="shift" if shift else "arrow")
+
+    def edge_position(self, position, direction):
         edges = self.clip_edges()
         if direction > 0:
-            index = bisect_right(edges, self.position)
+            index = bisect_right(edges, position)
         else:
-            index = bisect_left(edges, self.position) - 1
-        if 0 <= index < len(edges):
-            self.set_cursor(edges[index])
+            index = bisect_left(edges, position) - 1
+        return edges[index] if 0 <= index < len(edges) else None
+
+    def jump_to_clip_edge(self, direction):
+        position = self.edge_position(self.position, direction)
+        if position is not None:
+            self.set_cursor(position, navigation="edge")
+
+    def navigation_position(self, position, direction, action):
+        if action == "edge":
+            return self.edge_position(position, direction)
+        if action != "pointer":
+            return self.step_position(position, direction, action == "shift")
+        mode = self.preferences.pointer_mode
+        points = (range(0, self.timeline.duration + 1, SECOND) if mode is BrowseMode.SECONDS
+                  else self.browse_points(mode is BrowseMode.KEYFRAMES))
+        index = bisect_right(points, position) if direction > 0 else bisect_left(points, position) - 1
+        return points[index] if 0 <= index < len(points) else None
 
     def key_down(self, key, mods):
         if self.trim_drag is not None:
@@ -1237,7 +1362,7 @@ class Editor:
             self.close()
 
     def close(self):
-        self.preview.stop(clear=True)
+        self.preview.close()
         self.cancel_render.set()
         if self.index_job is not None:
             self.index_job.cancel()

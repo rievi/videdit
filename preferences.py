@@ -9,6 +9,9 @@ from pathlib import Path
 from timeline import SECOND, write_json
 
 NORMAL_SPEED_STEPS = 20
+DEFAULT_PREVIEW_SIZE = (768, 432)
+PREVIEW_SIZES = ((320, 180), (640, 360), DEFAULT_PREVIEW_SIZE, (854, 480),
+                 (960, 540), (1280, 720), (1920, 1080))
 
 
 def playback_speed_text(steps):
@@ -91,6 +94,7 @@ class BrowsePreferences:
     ruler_snap: RulerSnap = RulerSnap.NONE
     preview_backend: PreviewBackend = PreviewBackend.PYAV
     preview_speed_steps: int = NORMAL_SPEED_STEPS
+    preview_size: tuple[int, int] = DEFAULT_PREVIEW_SIZE
 
     @property
     def active_skips(self):
@@ -111,6 +115,7 @@ class BrowsePreferences:
             "ruler_snap": self.ruler_snap.name.lower(),
             "preview_backend": self.preview_backend.name.lower(),
             "preview_speed_steps": self.preview_speed_steps,
+            "preview_size": list(self.preview_size),
             "skips": {mode.name.lower(): {name: skip.to_data() for name, skip in shortcuts.items()}
                       for mode, shortcuts in self.skips.items()},
         }
@@ -135,6 +140,10 @@ class BrowsePreferences:
         speed = data.get("preview_speed_steps")
         if type(speed) is int and speed >= 1:
             self.preview_speed_steps = speed
+        size = data.get("preview_size")
+        if (isinstance(size, list) and all(type(value) is int for value in size)
+                and tuple(size) in PREVIEW_SIZES):
+            self.preview_size = tuple(size)
         saved_skips = data.get("skips")
         for mode, shortcuts in self.skips.items():
             key = mode.name.lower()
